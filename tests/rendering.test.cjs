@@ -12,6 +12,8 @@ function setup() {
     Zotero: { debug() {} },
     Services: { appShell: { hiddenDOMWindow: { atob } }, scriptloader: { loadSubScript(filename, target) {
       loads.push(filename);
+      // Gecko evaluates into the target while globalThis refers to a separate object.
+      target.globalThis = scope;
       vm.runInNewContext(fs.readFileSync(filename, "utf8"), target);
     } } },
     setTimeout() {},
