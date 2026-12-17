@@ -11,12 +11,17 @@ var ZRBTranslationRenderer = {
   },
 
   _loadLibrary(path, name) {
-    // markdown-it's browser build decodes its entity table with atob. A plain
-    // loadSubScript scope has no DOM globals, so provide this one explicitly.
-    const scope = { atob: (input) => Services.appShell.hiddenDOMWindow.atob(input) };
+    // In Gecko a loadSubScript target object is distinct from globalThis.
+    // Use the UMD libraries' CommonJS exports so both return to this scope.
+    const module = { exports: {} };
+    const scope = {
+      module,
+      exports: module.exports,
+      atob: (input) => Services.appShell.hiddenDOMWindow.atob(input),
+    };
     Services.scriptloader.loadSubScript(this.rootURI + path, scope);
-    if (!scope[name]) throw new Error("Could not load " + name);
-    return scope[name];
+    if (module.exports === scope.exports) throw new Error("Could not load " + name);
+    return module.exports;
   },
 
   _readMath(source, start) {
