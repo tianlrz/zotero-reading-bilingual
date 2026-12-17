@@ -85,6 +85,7 @@
   function initPrefs() {
     const providerSelect = document.getElementById("reading-bilingual-pref-provider");
     const baseUrlRow = document.getElementById("reading-bilingual-baseurl-row");
+    const baseUrlHint = document.getElementById("reading-bilingual-baseurl-hint");
     const baseUrlInput = document.getElementById("reading-bilingual-pref-baseurl");
     const apikeyInput = document.getElementById("reading-bilingual-pref-apikey");
     const testBtn = document.getElementById("reading-bilingual-pref-test-key");
@@ -164,6 +165,9 @@
       const preset = PRESETS[providerKey] || PRESETS.custom;
       if (baseUrlRow) {
         baseUrlRow.style.display = (providerKey === "gemini") ? "none" : "flex";
+      }
+      if (baseUrlHint) {
+        baseUrlHint.style.display = (providerKey === "gemini") ? "none" : "block";
       }
       if (apikeyInput) {
         apikeyInput.placeholder = preset.placeholder;
@@ -478,9 +482,15 @@
           if (msg.includes("prepayment") || msg.includes("depleted")) {
             extra = "<br/>提示：Google 提示该项目预付费额度耗尽。若使用免费额度，请在 Google AI Studio 新建一个普通项目（不要开启 Prepay）并重新获取 Key。";
           }
+          // The message can carry a user-supplied URL and line breaks (404 hint).
+          const safeMsg = msg
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/\n/g, "<br/>");
           updateKeyStatus(`
-            <div style="color: #b91c1c; background: rgba(239, 68, 68, 0.08); padding: 8px 12px; border-radius: 6px; border: 1px solid rgba(239, 68, 68, 0.25);">
-              连接失败: ${msg}${extra}
+            <div style="color: #b91c1c; background: rgba(239, 68, 68, 0.08); padding: 8px 12px; border-radius: 6px; border: 1px solid rgba(239, 68, 68, 0.25); word-break: break-all;">
+              连接失败: ${safeMsg}${extra}
             </div>
           `);
         }
