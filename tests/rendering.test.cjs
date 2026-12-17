@@ -59,6 +59,80 @@ test("Markdown renders emphasis, hard breaks, lists, headings and tables", () =>
   assert.ok(render("参数 | 值\n--- | ---\n学习率 | 0.01").querySelector("table"));
 });
 
+test("retranslating one paragraph bypasses its cached result and updates only that card", async () => {
+  const { plugin, doc } = setup();
+  const source = "One source paragraph";
+  const card = plugin.createCardElement({}, doc, source, "旧译文");
+  plugin.addRetranslateButton(card, {}, doc);
+  doc.body.appendChild(card);
+  const other = plugin.createCardElement({}, doc, "Another paragraph", "另一段");
+  plugin.addRetranslateButton(other, {}, doc);
+  doc.body.appendChild(other);
+  const requests = [], saved = [];
+  plugin.getProvider = () => "gemini";
+  plugin.getApiKey = () => "test-key";
+  plugin.getModel = () => "gemini-test";
+  plugin.getBaseUrl = () => "";
+  plugin.loadCache = async () => { throw new Error("The old translation must not be read"); };
+  plugin.callGeminiBatch = async paragraphs => { requests.push(paragraphs); return ["新的译文"]; };
+  plugin.callOpenAIBatch = async () => { throw new Error("Gemini must use its provider-specific path"); };
+  plugin.saveCache = async (_reader, entries) => saved.push(entries);
+
+  assert.equal(card.querySelectorAll(".zrb-btn-retranslate").length, 1);
+  card.querySelector(".zrb-btn-retranslate").click();
+  await new Promise(setImmediate);
+  // The plugin runs in a separate vm realm, so compare plain JSON values.
+  assert.deepEqual(JSON.parse(JSON.stringify(requests)), [[source]]);
+  assert.equal(card.querySelector(".zrb-card-content").textContent, "新的译文");
+  assert.equal(other.querySelector(".zrb-card-content").textContent, "另一段");
+  assert.deepEqual(JSON.parse(JSON.stringify(saved)), [{ [source]: "新的译文" }]);
+  assert.equal(card.querySelector(".zrb-btn-retranslate").disabled, false);
+});
+
+test("retranslate button is limited to ordinary paragraph cards", async () => {
+  const { plugin, doc } = setup();
+  const reader = {};
+  const paragraph = plugin.createCardElement(reader, doc, "Paragraph", "段落");
+  plugin.addRetranslateButton(paragraph, reader, doc);
+  assert.equal(paragraph.querySelectorAll(".zrb-btn-retranslate").length, 1);
+  plugin.addRetranslateButton(paragraph, reader, doc);
+  assert.equal(paragraph.querySelectorAll(".zrb-btn-retranslate").length, 1, "must not add a duplicate button");
+
+  const table = plugin.createCardElement(reader, doc, "A B 1 2", "| A | B |\n| 1 | 2 |");
+  table.classList.add("zotero-bilingual-table-card");
+  const pending = plugin.createCardElement(reader, doc, "Pending", "", true);
+  const selection = plugin.createCardElement(reader, doc, "Selected text", "选中文本");
+  selection.classList.add("zotero-bilingual-selection-card");
+  for (const card of [table, pending, selection]) {
+    plugin.addRetranslateButton(card, reader, doc);
+    assert.equal(card.querySelector(".zrb-btn-retranslate"), null);
+  }
+
+  // Even if a button were forced onto them, the guard must stop any request or cache write.
+  doc.body.append(table, pending, selection);
+  plugin.callGeminiBatch = async () => { throw new Error("Only paragraph cards may be retranslated"); };
+  plugin.callOpenAIBatch = plugin.callGeminiBatch;
+  plugin.saveCache = async () => { throw new Error("Only paragraph cards may update the cache"); };
+  const tableBefore = table.innerHTML;
+  for (const card of [table, pending, selection]) await plugin.retranslateCard(card, reader, doc);
+  assert.equal(table.innerHTML, tableBefore);
+
+  // Concurrent clicks on one card send a single request.
+  doc.body.appendChild(paragraph);
+  let calls = 0, release;
+  plugin.getProvider = () => "openai";
+  plugin.getApiKey = () => "k"; plugin.getModel = () => "m"; plugin.getBaseUrl = () => "";
+  plugin.callOpenAIBatch = () => { calls++; return new Promise(resolve => { release = () => resolve(["新译文"]); }); };
+  plugin.saveCache = async () => {};
+  const first = plugin.retranslateCard(paragraph, reader, doc);
+  const second = plugin.retranslateCard(paragraph, reader, doc);
+  assert.equal(paragraph.querySelector(".zrb-btn-retranslate").disabled, true);
+  release();
+  await Promise.all([first, second]);
+  assert.equal(calls, 1);
+  assert.equal(paragraph.querySelector(".zrb-card-content").textContent, "新译文");
+});
+
 test("table translation pipe rows render as a semantic grid and malformed rows stay readable", () => {
   const { doc, plugin, renderer } = setup();
   const card = doc.createElement("div");
