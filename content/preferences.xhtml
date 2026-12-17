@@ -27,7 +27,7 @@
 					<html:option value="moonshot">月之暗面 Kimi (Moonshot)</html:option>
 					<html:option value="qwen">阿里百炼 (通义千问 Qwen)</html:option>
 					<html:option value="openai">OpenAI (官方)</html:option>
-					<html:option value="custom">自定义 OpenAI 兼容接口</html:option>
+					<html:option value="custom">自定义 OpenAI 兼容接口 (Chat Completions)</html:option>
 				</html:select>
 			</hbox>
 
@@ -35,9 +35,12 @@
 			<hbox id="reading-bilingual-baseurl-row" align="center" style="gap: 12px;">
 				<label value="接口地址 (URL):" style="width: 95px;"/>
 				<html:input id="reading-bilingual-pref-baseurl" type="text"
-				            placeholder="例如: https://api.deepseek.com/v1"
+				            placeholder="Base URL，如 https://api.example.com/v1，或完整 /chat/completions 地址"
 				            style="flex: 1; padding: 7px 10px; border: 1px solid var(--material-panedivider, #ccc); border-radius: 6px; font-family: monospace; font-size: 12px; background: var(--material-sidepane, #fff); color: inherit;"/>
 			</hbox>
+			<html:div id="reading-bilingual-baseurl-hint" style="margin-left: 107px; font-size: 11.5px; line-height: 1.5; opacity: 0.75;">
+				可填写 Base URL（如 https://api.example.com/v1），也可直接粘贴服务商提供的完整 /chat/completions 地址，插件会自动识别，不会重复拼接。自定义服务商需兼容 OpenAI Chat Completions 接口（暂不支持 Responses API）。
+			</html:div>
 
 			<!-- API Key -->
 			<hbox align="center" style="gap: 12px;">

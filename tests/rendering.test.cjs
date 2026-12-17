@@ -12,6 +12,8 @@ function setup() {
     Zotero: { debug() {} },
     Services: { appShell: { hiddenDOMWindow: { atob } }, scriptloader: { loadSubScript(filename, target) {
       loads.push(filename);
+      // Gecko evaluates into the target while globalThis refers to a separate object.
+      target.globalThis = scope;
       vm.runInNewContext(fs.readFileSync(filename, "utf8"), target);
     } } },
     setTimeout() {},
@@ -61,7 +63,11 @@ test("retranslating one paragraph bypasses its cached result and updates only th
   const { plugin, doc } = setup();
   const source = "One source paragraph";
   const card = plugin.createCardElement({}, doc, source, "旧译文");
+  plugin.addRetranslateButton(card, {}, doc);
   doc.body.appendChild(card);
+  const other = plugin.createCardElement({}, doc, "Another paragraph", "另一段");
+  plugin.addRetranslateButton(other, {}, doc);
+  doc.body.appendChild(other);
   const requests = [], saved = [];
   plugin.getProvider = () => "gemini";
   plugin.getApiKey = () => "test-key";
@@ -72,12 +78,99 @@ test("retranslating one paragraph bypasses its cached result and updates only th
   plugin.callOpenAIBatch = async () => { throw new Error("Gemini must use its provider-specific path"); };
   plugin.saveCache = async (_reader, entries) => saved.push(entries);
 
+  assert.equal(card.querySelectorAll(".zrb-btn-retranslate").length, 1);
   card.querySelector(".zrb-btn-retranslate").click();
   await new Promise(setImmediate);
-  assert.deepEqual(requests, [[source]]);
+  // The plugin runs in a separate vm realm, so compare plain JSON values.
+  assert.deepEqual(JSON.parse(JSON.stringify(requests)), [[source]]);
   assert.equal(card.querySelector(".zrb-card-content").textContent, "新的译文");
-  assert.deepEqual(saved, [{ [source]: "新的译文" }]);
+  assert.equal(other.querySelector(".zrb-card-content").textContent, "另一段");
+  assert.deepEqual(JSON.parse(JSON.stringify(saved)), [{ [source]: "新的译文" }]);
   assert.equal(card.querySelector(".zrb-btn-retranslate").disabled, false);
+});
+
+test("retranslate button is limited to ordinary paragraph cards", async () => {
+  const { plugin, doc } = setup();
+  const reader = {};
+  const paragraph = plugin.createCardElement(reader, doc, "Paragraph", "段落");
+  plugin.addRetranslateButton(paragraph, reader, doc);
+  assert.equal(paragraph.querySelectorAll(".zrb-btn-retranslate").length, 1);
+  plugin.addRetranslateButton(paragraph, reader, doc);
+  assert.equal(paragraph.querySelectorAll(".zrb-btn-retranslate").length, 1, "must not add a duplicate button");
+
+  const table = plugin.createCardElement(reader, doc, "A B 1 2", "| A | B |\n| 1 | 2 |");
+  table.classList.add("zotero-bilingual-table-card");
+  const pending = plugin.createCardElement(reader, doc, "Pending", "", true);
+  const selection = plugin.createCardElement(reader, doc, "Selected text", "选中文本");
+  selection.classList.add("zotero-bilingual-selection-card");
+  for (const card of [table, pending, selection]) {
+    plugin.addRetranslateButton(card, reader, doc);
+    assert.equal(card.querySelector(".zrb-btn-retranslate"), null);
+  }
+
+  // Even if a button were forced onto them, the guard must stop any request or cache write.
+  doc.body.append(table, pending, selection);
+  plugin.callGeminiBatch = async () => { throw new Error("Only paragraph cards may be retranslated"); };
+  plugin.callOpenAIBatch = plugin.callGeminiBatch;
+  plugin.saveCache = async () => { throw new Error("Only paragraph cards may update the cache"); };
+  const tableBefore = table.innerHTML;
+  for (const card of [table, pending, selection]) await plugin.retranslateCard(card, reader, doc);
+  assert.equal(table.innerHTML, tableBefore);
+
+  // Concurrent clicks on one card send a single request.
+  doc.body.appendChild(paragraph);
+  let calls = 0, release;
+  plugin.getProvider = () => "openai";
+  plugin.getApiKey = () => "k"; plugin.getModel = () => "m"; plugin.getBaseUrl = () => "";
+  plugin.callOpenAIBatch = () => { calls++; return new Promise(resolve => { release = () => resolve(["新译文"]); }); };
+  plugin.saveCache = async () => {};
+  const first = plugin.retranslateCard(paragraph, reader, doc);
+  const second = plugin.retranslateCard(paragraph, reader, doc);
+  assert.equal(paragraph.querySelector(".zrb-btn-retranslate").disabled, true);
+  release();
+  await Promise.all([first, second]);
+  assert.equal(calls, 1);
+  assert.equal(paragraph.querySelector(".zrb-card-content").textContent, "新译文");
+});
+
+test("table translation pipe rows render as a semantic grid and malformed rows stay readable", () => {
+  const { doc, plugin, renderer } = setup();
+  const card = doc.createElement("div");
+  card.className = "zotero-bilingual-card zotero-bilingual-table-card";
+  const content = doc.createElement("div");
+  content.className = "zrb-card-content";
+  card.appendChild(content);
+  doc.body.appendChild(card);
+  const source = "| 参数 | 值 |\n| --- | --- |\n| 学习率 | 0.001 |\n| 批大小 | 32 |";
+  plugin.setTranslationContent(content, source);
+  assert.equal(content.querySelectorAll("thead th").length, 2);
+  assert.equal(content.querySelectorAll("tbody tr").length, 2);
+  assert.equal(content.querySelector("tbody th[scope='row']").textContent, "学习率");
+  assert.equal(content.querySelectorAll("tbody td")[0].textContent, "0.001");
+  assert.equal(renderer.getSource(content), source);
+
+  const malformed = doc.createElement("div");
+  renderer.renderInto(malformed, "项目 | 值\n学习率 | 0.001 | 多余值", { table: true });
+  assert.equal(malformed.querySelector("table"), null);
+  assert.equal(malformed.textContent, "项目 | 值\n学习率 | 0.001 | 多余值");
+});
+
+test("image and unknown source crops cannot enter table translation or retain old table cards", async () => {
+  const { plugin, doc } = setup();
+  doc.body.innerHTML = '<figure class="sdt-source-crop" data-ref-path="0"><img><span>Architecture labels</span></figure><div class="zotero-bilingual-card zotero-bilingual-table-card">Wrong cached table</div><figcaption>Figure 1 Architecture</figcaption><figure class="sdt-source-crop" data-ref-path="1"></figure><figure class="sdt-source-crop" data-ref-path="2"></figure><figure class="sdt-source-crop"></figure>';
+  const reader = { _internalReader: { _sdt: { structure: { content: [{ type: "image" }, { type: "table" }, { type: "math" }] } } } };
+  const crops = doc.querySelectorAll("figure");
+  assert.equal(plugin.isTableTranslationSource(reader, crops[0]), false);
+  assert.equal(plugin.isTableTranslationSource(reader, crops[1]), true);
+  assert.equal(plugin.isTableTranslationSource(reader, crops[2]), false);
+  assert.equal(plugin.isTableTranslationSource(reader, crops[3]), false);
+  assert.equal(plugin.isTableTranslationSource({}, crops[1]), false);
+  plugin.loadCache = async () => { throw new Error("Image must not read a table translation"); };
+  plugin.callModelText = async () => { throw new Error("Image must not request a table translation"); };
+  plugin.removeMisclassifiedTableCards(reader, doc);
+  await plugin.translateTableBlock({ element: crops[0], text: "Architecture labels" }, reader, doc);
+  assert.equal(doc.querySelectorAll(".zotero-bilingual-table-card").length, 0);
+  assert.equal(doc.querySelectorAll("img,figcaption").length, 2);
 });
 
 test("card styles preserve plain line breaks and allow rendered Markdown and editing", () => {

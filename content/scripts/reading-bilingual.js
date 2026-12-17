@@ -214,6 +214,90 @@ var ReadingBilingual = {
     Zotero.Prefs.set(this.PREF_MODEL, (model || "").trim(), true);
   },
 
+  // Preset Base URLs of the OpenAI-compatible providers. Used when the Base URL
+  // field is empty; an unknown provider falls back to DeepSeek as before.
+  OPENAI_DEFAULT_BASE_URLS: {
+    deepseek: "https://api.deepseek.com/v1",
+    siliconflow: "https://api.siliconflow.cn/v1",
+    openrouter: "https://openrouter.ai/api/v1",
+    moonshot: "https://api.moonshot.cn/v1",
+    qwen: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    openai: "https://api.openai.com/v1",
+  },
+
+  // The user may type a Base URL (".../v1"), a full Chat Completions URL
+  // (".../v1/chat/completions") or even a "/models" URL. Split off an optional
+  // ?query/#hash (Azure-style "?api-version=...") and reduce the path to the Base
+  // URL, so the endpoint suffix is never appended twice. Only a trailing
+  // /chat/completions or /models segment is removed, so paths that do not use
+  // /v1 ("/api/paas/v4", "/openai/v1", gateways) are kept as typed.
+  _parseOpenAIUrl(rawUrl) {
+    const s = String(rawUrl == null ? "" : rawUrl).trim();
+    const cut = s.search(/[?#]/);
+    let base = cut === -1 ? s : s.slice(0, cut);
+    const suffix = cut === -1 ? "" : s.slice(cut);
+    let prev;
+    do {
+      prev = base;
+      base = base.replace(/\/+$/, "").replace(/\/(?:chat\/completions|models)$/i, "");
+    } while (base !== prev);
+    return { base, suffix };
+  },
+
+  normalizeOpenAIBaseUrl(rawUrl) {
+    return this._parseOpenAIUrl(rawUrl).base;
+  },
+
+  buildChatCompletionsEndpoint(rawUrl) {
+    const { base, suffix } = this._parseOpenAIUrl(rawUrl);
+    return `${base}/chat/completions${suffix}`;
+  },
+
+  buildModelsEndpoint(rawUrl) {
+    const { base, suffix } = this._parseOpenAIUrl(rawUrl);
+    return `${base}/models${suffix}`;
+  },
+
+  // The URL the user configured, or the preset of the provider if it is empty.
+  resolveOpenAIBaseUrl(provider, baseUrl = "") {
+    const configured = String(baseUrl || this.getBaseUrl() || "").trim();
+    if (configured) return configured;
+    return this.OPENAI_DEFAULT_BASE_URLS[provider] || this.OPENAI_DEFAULT_BASE_URLS.deepseek;
+  },
+
+  // For error messages: keep scheme + host + path only. Credentials in the
+  // userinfo part and anything in the query/hash (API keys, tokens) are dropped.
+  sanitizeUrlForDisplay(rawUrl) {
+    const s = String(rawUrl == null ? "" : rawUrl).trim();
+    const m = s.match(/^([a-z][a-z0-9+.-]*:\/\/)([^/?#]*)([^?#]*)/i);
+    if (!m) return s.replace(/[?#].*$/, "");
+    const host = m[2].slice(m[2].lastIndexOf("@") + 1);
+    return `${m[1]}${host}${m[3]}`;
+  },
+
+  // HTTP error text. A 404 on an OpenAI-compatible endpoint is almost always a
+  // wrong URL, so spell out the accepted formats and show the (sanitized) URL
+  // that was actually requested.
+  formatHttpError(status, detail, endpoint) {
+    let msg = `HTTP ${status}`;
+    if (detail) msg += `: ${detail}`;
+    if (Number(status) === 404 && endpoint) {
+      msg += `\n请检查接口地址格式：可填写 Base URL（如 https://api.example.com/v1），` +
+        `也可直接粘贴完整的 /chat/completions 地址；服务商需兼容 OpenAI Chat Completions 接口（暂不支持 Responses API）。` +
+        `\n实际请求地址：${this.sanitizeUrlForDisplay(endpoint)}`;
+    }
+    return msg;
+  },
+
+  async readHttpError(resp, endpoint, fallbackDetail = "") {
+    let detail = fallbackDetail;
+    try {
+      const errData = await resp.json();
+      if (errData.error?.message) detail = errData.error.message;
+    } catch (e) {}
+    return this.formatHttpError(resp.status, detail, endpoint);
+  },
+
   async fetchAvailableModels(apiKey, provider = "gemini", baseUrl = "") {
     const key = (apiKey || this.getApiKey() || "").trim();
     if (!key) throw new Error("请先填写 API Key");
@@ -295,20 +379,7 @@ var ReadingBilingual = {
     }
 
     // OpenAI-compatible providers: DeepSeek, SiliconFlow, OpenRouter, Moonshot, Qwen, OpenAI, Custom
-    let effectiveUrl = (baseUrl || this.getBaseUrl() || "").trim();
-    if (!effectiveUrl) {
-      const defaultUrls = {
-        deepseek: "https://api.deepseek.com/v1",
-        siliconflow: "https://api.siliconflow.cn/v1",
-        openrouter: "https://openrouter.ai/api/v1",
-        moonshot: "https://api.moonshot.cn/v1",
-        qwen: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-        openai: "https://api.openai.com/v1"
-      };
-      effectiveUrl = defaultUrls[targetProvider] || "https://api.deepseek.com/v1";
-    }
-
-    const modelsEndpoint = `${effectiveUrl.replace(/\/+$/, "")}/models`;
+    const modelsEndpoint = this.buildModelsEndpoint(this.resolveOpenAIBaseUrl(targetProvider, baseUrl));
     const response = await fetch(modelsEndpoint, {
       method: "GET",
       headers: {
@@ -318,14 +389,12 @@ var ReadingBilingual = {
     });
 
     if (!response.ok) {
-      let errText = "";
+      let errText = response.statusText;
       try {
         const errJson = await response.json();
         errText = errJson.error?.message || response.statusText;
-      } catch (e) {
-        errText = response.statusText;
-      }
-      throw new Error(`HTTP ${response.status}: ${errText}`);
+      } catch (e) {}
+      throw new Error(this.formatHttpError(response.status, errText, modelsEndpoint));
     }
 
     const data = await response.json();
@@ -1006,6 +1075,59 @@ var ReadingBilingual = {
       .zotero-bilingual-table-card .zrb-card-content:not(.zrb-rich-text) {
         white-space: pre-wrap !important;
         font-variant-numeric: tabular-nums !important;
+      }
+      .zotero-bilingual-table-card {
+        min-width: 0 !important;
+        max-width: 100% !important;
+        box-sizing: border-box !important;
+      }
+      .zrb-table-scroll {
+        max-width: 100% !important;
+        overflow-x: auto !important;
+        overscroll-behavior-x: contain !important;
+        font-size: 0.9em !important;
+        line-height: 1.5 !important;
+      }
+      .zrb-table-scroll:focus-visible {
+        outline: 2px solid ${theme.border} !important;
+        outline-offset: 2px !important;
+      }
+      .zrb-rich-text .zrb-translation-table {
+        min-width: calc(var(--zrb-table-columns) * 6em + 4em) !important;
+        border-collapse: separate !important;
+        border-spacing: 0 !important;
+        margin: 0 !important;
+        font: inherit !important;
+        color: inherit !important;
+        font-variant-numeric: tabular-nums !important;
+      }
+      .zrb-translation-table :is(th, td) {
+        padding: 0.5em 0.65em !important;
+        min-width: 4.5em !important;
+        max-width: 14em !important;
+        vertical-align: middle !important;
+        text-align: center !important;
+        text-indent: 0 !important;
+        font: inherit !important;
+        white-space: normal !important;
+        word-break: normal !important;
+        overflow-wrap: break-word !important;
+      }
+      .zrb-translation-table thead th {
+        font-weight: 600 !important;
+        background: ${theme.bgTint} !important;
+      }
+      .zrb-translation-table tr > :first-child {
+        position: sticky !important;
+        left: 0 !important;
+        z-index: 1 !important;
+        min-width: 8em !important;
+        text-align: left !important;
+        font-weight: 600 !important;
+        background: var(--background-color, Canvas) !important;
+      }
+      .zrb-translation-table tbody tr:nth-child(even) td {
+        background: rgba(127,127,127,0.04) !important;
       }
       .zotero-bilingual-toc-card {
         margin: 12px 0 20px 0 !important;
@@ -2382,14 +2504,6 @@ var ReadingBilingual = {
     const actions = doc.createElement("div");
     actions.className = "zrb-card-actions";
 
-    const retranslateBtn = doc.createElement("button");
-    retranslateBtn.type = "button";
-    retranslateBtn.className = "zrb-card-action-btn zrb-btn-retranslate";
-    retranslateBtn.title = "重新翻译本段";
-    retranslateBtn.setAttribute("aria-label", "重新翻译本段");
-    retranslateBtn.textContent = "↻ 重译本段";
-    actions.appendChild(retranslateBtn);
-
     const editBtn = doc.createElement("button");
     editBtn.type = "button";
     editBtn.className = "zrb-card-action-btn zrb-btn-edit";
@@ -2421,10 +2535,40 @@ var ReadingBilingual = {
   },
 
   setTranslationContent(content, text, plain = false) {
-    ZRBTranslationRenderer.renderInto(content, text, { plain });
+    const card = content?.closest?.(".zotero-bilingual-card");
+    ZRBTranslationRenderer.renderInto(content, text, { plain, table: card?.classList.contains("zotero-bilingual-table-card") });
+  },
+
+  // Only an ordinary paragraph card can be retranslated through the paragraph
+  // batch API. Table cards use a whole-table prompt and pipe format, pending
+  // cards are still being filled in by another request, and selection cards
+  // are free-form snippets that do not belong to a document paragraph.
+  isRetranslatableCard(card) {
+    return !!card && card.classList.contains("zotero-bilingual-card") &&
+      !card.classList.contains("zotero-bilingual-table-card") &&
+      !card.classList.contains("zotero-bilingual-selection-card") &&
+      !card.classList.contains("translating");
+  },
+
+  addRetranslateButton(card, reader, doc) {
+    if (!this.isRetranslatableCard(card) || card.querySelector(".zrb-btn-retranslate")) return;
+    const actions = card.querySelector(".zrb-card-actions");
+    if (!actions) return;
+    const button = doc.createElement("button");
+    button.type = "button";
+    button.className = "zrb-card-action-btn zrb-btn-retranslate";
+    button.title = "重新翻译本段";
+    button.setAttribute("aria-label", "重新翻译本段");
+    button.textContent = "↻ 重译本段";
+    button.onclick = (event) => {
+      event.stopPropagation();
+      void this.retranslateCard(card, reader, doc);
+    };
+    actions.insertBefore(button, actions.firstChild);
   },
 
   async retranslateCard(card, reader, doc) {
+    if (!this.isRetranslatableCard(card)) return;
     if (!card?.isConnected || doc?.defaultView?.closed || card.classList.contains("zrb-in-edit")) return;
     const originalText = card.dataset.origText;
     if (!originalText || card.dataset.zrbRetranslating === "true") return;
@@ -2468,14 +2612,6 @@ var ReadingBilingual = {
   attachCardActionHandlers(card, reader, doc, origText) {
     if (!card || card._zrbHandlersAttached) return;
     card._zrbHandlersAttached = true;
-
-    const retranslateBtn = card.querySelector(".zrb-btn-retranslate");
-    if (retranslateBtn) {
-      retranslateBtn.onclick = (event) => {
-        event.stopPropagation();
-        void this.retranslateCard(card, reader, doc);
-      };
-    }
 
     const startEdit = () => {
       if (card.classList.contains("zrb-in-edit")) return;
@@ -2773,6 +2909,7 @@ var ReadingBilingual = {
       `正在调用 ${pLabel} 翻译所选文本…`,
       true
     );
+    placeholder.classList.add("zotero-bilingual-selection-card");
 
     if (targetEl.tagName && targetEl.tagName.toLowerCase() === "li") {
       targetEl.appendChild(placeholder);
@@ -2811,6 +2948,7 @@ var ReadingBilingual = {
   // Core Translation Method with Instant Cache & Batching
   async translateReader(reader, doc, isAuto = false, forceReTranslate = false) {
     let isResume = false;
+    this.removeMisclassifiedTableCards(reader, doc);
     const outerDoc = reader._iframeWindow?.document || reader._iframe?.contentDocument || doc;
     const btn = outerDoc.getElementById("zotero-reading-bilingual-btn") || doc.getElementById("zotero-reading-bilingual-btn");
     const btnText = outerDoc.getElementById("zrb-btn-text") || doc.getElementById("zrb-btn-text");
@@ -3172,6 +3310,7 @@ var ReadingBilingual = {
     const translateTables = this.getTranslateTables();
     const tableUnitSelector = "#sdt-content table, #sdt-content figure.sdt-source-crop, table, figure.sdt-source-crop";
     for (const el of (translateTables ? Array.from(doc.querySelectorAll(tableUnitSelector)) : [])) {
+      if (!this.isTableTranslationSource(reader, el)) continue;
       if (el.closest(".zotero-bilingual-card, .zotero-bilingual-ref-notice")) continue;
       if (el.classList.contains("sdt-math") || el.querySelector(".sdt-math")) continue;
       if (tableBlocks.some((b) => b.element.contains(el))) continue;
@@ -3349,6 +3488,7 @@ var ReadingBilingual = {
           // Cache hit! Instant injection with 0 API cost
           const zh = this.cleanTypography(localCache[text]);
           const card = this.createCardElement(reader, doc, text, zh, false);
+          this.addRetranslateButton(card, reader, doc);
           insertCard(p, card);
           cachedCount++;
         } else {
@@ -3443,6 +3583,7 @@ var ReadingBilingual = {
               if (contentEl) this.setTranslationContent(contentEl, textResult);
               else card.textContent = textResult;
               this.attachCardActionHandlers(card, reader, doc, placeholders[idx].text);
+              this.addRetranslateButton(card, reader, doc);
               newlyTranslatedMap[placeholders[idx].text] = textResult;
               batchResults[placeholders[idx].text] = textResult;
               completedCount++;
@@ -3465,6 +3606,7 @@ var ReadingBilingual = {
             if (contentEl) this.setTranslationContent(contentEl, errMsg, true);
             else card.textContent = errMsg;
             this.attachCardActionHandlers(card, reader, doc, item.text);
+            this.addRetranslateButton(card, reader, doc);
           });
         }
 
@@ -3615,21 +3757,7 @@ var ReadingBilingual = {
     const key = (apiKey || "").trim();
     if (!key) throw new Error("请先配置 API Key");
 
-    let effectiveUrl = (baseUrl || this.getBaseUrl() || "").trim();
-    if (!effectiveUrl) {
-      const provider = this.getProvider();
-      const defaultUrls = {
-        deepseek: "https://api.deepseek.com/v1",
-        siliconflow: "https://api.siliconflow.cn/v1",
-        openrouter: "https://openrouter.ai/api/v1",
-        moonshot: "https://api.moonshot.cn/v1",
-        qwen: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-        openai: "https://api.openai.com/v1"
-      };
-      effectiveUrl = defaultUrls[provider] || "https://api.deepseek.com/v1";
-    }
-
-    const endpoint = `${effectiveUrl.replace(/\/+$/, "")}/chat/completions`;
+    const endpoint = this.buildChatCompletionsEndpoint(this.resolveOpenAIBaseUrl(this.getProvider(), baseUrl));
     const userPrompt = paragraphsText.map((t, i) => `【P${i + 1}】\n${t}`).join("\n\n");
 
     const bodyObj = {
@@ -3661,14 +3789,7 @@ var ReadingBilingual = {
             return this.parseBatchedTranslations(content, paragraphsText.length);
           }
         } else {
-          let errMsg = `HTTP ${resp.status}`;
-          try {
-            const errData = await resp.json();
-            if (errData.error?.message) {
-              errMsg += `: ${errData.error.message}`;
-            }
-          } catch (e) {}
-          lastError = new Error(errMsg);
+          lastError = new Error(await this.readHttpError(resp, endpoint));
         }
       } catch (err) {
         lastError = err;
@@ -3740,19 +3861,7 @@ var ReadingBilingual = {
       }
       throw lastError || new Error("Gemini 请求失败");
     } else {
-      let effectiveUrl = (baseUrl || this.getBaseUrl() || "").trim();
-      if (!effectiveUrl) {
-        const defaultUrls = {
-          deepseek: "https://api.deepseek.com/v1",
-          siliconflow: "https://api.siliconflow.cn/v1",
-          openrouter: "https://openrouter.ai/api/v1",
-          moonshot: "https://api.moonshot.cn/v1",
-          qwen: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-          openai: "https://api.openai.com/v1"
-        };
-        effectiveUrl = defaultUrls[provider] || "https://api.deepseek.com/v1";
-      }
-      const endpoint = `${effectiveUrl.replace(/\/+$/, "")}/chat/completions`;
+      const endpoint = this.buildChatCompletionsEndpoint(this.resolveOpenAIBaseUrl(provider, baseUrl));
       const messages = [];
       if (systemPrompt) {
         messages.push({ role: "system", content: systemPrompt });
@@ -3780,12 +3889,7 @@ var ReadingBilingual = {
             const content = data.choices?.[0]?.message?.content || "";
             if (content) return content.trim();
           } else {
-            let errMsg = `HTTP ${resp.status}`;
-            try {
-              const errData = await resp.json();
-              if (errData.error?.message) errMsg += `: ${errData.error.message}`;
-            } catch (e) {}
-            lastError = new Error(errMsg);
+            lastError = new Error(await this.readHttpError(resp, endpoint));
           }
         } catch (e) {
           lastError = e;
@@ -3798,8 +3902,35 @@ var ReadingBilingual = {
     }
   },
 
+  isTableTranslationSource(reader, element) {
+    if (element?.matches?.("table")) return true;
+    if (!element?.matches?.("figure.sdt-source-crop") || element.classList.contains("sdt-math")) return false;
+
+    const ref = element.getAttribute("data-ref-path");
+    if (!ref || !/^\d+(?:\.\d+)*$/.test(ref)) return false;
+
+    try {
+      const internal = reader?._internalReader || reader;
+      let node = internal?._sdt?.structure;
+      for (const index of ref.split(".")) node = node?.content?.[Number(index)];
+      return node?.type === "table";
+    } catch {
+      return false;
+    }
+  },
+
+  removeMisclassifiedTableCards(reader, doc) {
+    for (const source of doc.querySelectorAll("figure.sdt-source-crop")) {
+      if (this.isTableTranslationSource(reader, source)) continue;
+      while (source.nextElementSibling?.classList.contains("zotero-bilingual-table-card")) {
+        source.nextElementSibling.remove();
+      }
+    }
+  },
+
   async translateTableBlock(block, reader, doc, forceReTranslate = false) {
     if (!block || !block.element || !block.text) return;
+    if (!this.isTableTranslationSource(reader, block.element)) return;
     const el = block.element;
     const text = block.text;
 
