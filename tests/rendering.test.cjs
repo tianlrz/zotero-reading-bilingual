@@ -8,8 +8,9 @@ const { JSDOM } = require("jsdom");
 const root = path.resolve(__dirname, "..");
 function setup() {
   const loads = [];
+  const prefs = new Map();
   const scope = {
-    Zotero: { debug() {} },
+    Zotero: { debug() {}, Prefs: { get(key) { return prefs.get(key); }, set(key, value) { prefs.set(key, value); } } },
     Services: { appShell: { hiddenDOMWindow: { atob } }, scriptloader: { loadSubScript(filename, target) {
       loads.push(filename);
       // Gecko evaluates into the target while globalThis refers to a separate object.
@@ -32,7 +33,7 @@ function setup() {
     doc.body.appendChild(card);
     return card.querySelector(".zrb-card-content");
   };
-  return { doc, renderer, plugin, render, loads };
+  return { doc, renderer, plugin, render, loads, prefs };
 }
 
 test("plain cached paragraphs keep line breaks without loading rendering libraries", () => {
@@ -57,6 +58,194 @@ test("Markdown renders emphasis, hard breaks, lists, headings and tables", () =>
   assert.equal(content.querySelector("td").textContent, "学习率");
   assert.equal(renderer.getSource(content), source);
   assert.ok(render("参数 | 值\n--- | ---\n学习率 | 0.01").querySelector("table"));
+});
+
+
+test("reader display mode selector remembers translation-only mode and preserves figures", async () => {
+  const { doc, plugin, prefs } = setup();
+  const sdt = doc.createElement("div");
+  sdt.id = "sdt-content";
+  const source = doc.createElement("p");
+  source.textContent = "Original paragraph ";
+  const image = doc.createElement("img");
+  image.alt = "chart";
+  source.appendChild(image);
+  sdt.appendChild(source);
+  doc.body.appendChild(sdt);
+  const card = plugin.createCardElement({}, doc, "Original paragraph", "译文");
+  source.insertAdjacentElement("afterend", card);
+
+  const toolbarDoc = new JSDOM("<!doctype html><html><head></head><body><div class='toolbar'><div class='end'><button class='toolbar-button find'></button></div></div></body></html>").window.document;
+  const reader = { _iframeWindow: { document: toolbarDoc } };
+  plugin.getRealContentDoc = () => doc;
+  const displayStyle = doc.createElement("style");
+  displayStyle.textContent = plugin.getGeneratedCSS();
+  doc.head.appendChild(displayStyle);
+  plugin.injectToolbarButton(reader, toolbarDoc);
+
+  const selector = toolbarDoc.getElementById("zrb-display-mode");
+  assert.ok(selector);
+  assert.deepEqual(Array.from(selector.options).map((option) => option.value), ["original", "bilingual", "translation"]);
+  selector.value = "translation";
+  selector.dispatchEvent(new toolbarDoc.defaultView.Event("change", { bubbles: true }));
+  await new Promise(setImmediate);
+
+  assert.equal(prefs.get(plugin.PREF_READER_DISPLAY_MODE), "translation");
+  assert.equal(doc.documentElement.dataset.zrbDisplayMode, "translation");
+  assert.ok(doc.documentElement.classList.contains("zrb-translation-only"));
+  assert.equal(source.querySelector(".zrb-original-text").textContent, "Original paragraph ");
+  assert.equal(doc.defaultView.getComputedStyle(source.querySelector(".zrb-original-text")).display, "none");
+  assert.equal(source.querySelector("img"), image);
+  assert.notEqual(doc.defaultView.getComputedStyle(image).display, "none");
+  assert.equal(selector.value, "translation");
+
+  const reopened = new JSDOM("<!doctype html><html><body><div id='sdt-content'><p>Reopened PDF text</p></div></body></html>").window.document;
+  plugin.restoreReaderDisplayMode(reopened);
+  assert.equal(reopened.documentElement.dataset.zrbDisplayMode, "translation");
+  assert.ok(reopened.documentElement.classList.contains("zrb-translation-only"));
+
+  await plugin.setReaderDisplayMode(reader, "bilingual");
+  assert.equal(doc.documentElement.classList.contains("zrb-translation-only"), false);
+  assert.notEqual(doc.defaultView.getComputedStyle(source.querySelector(".zrb-original-text")).display, "none");
+  await plugin.setReaderDisplayMode(reader, "original");
+  assert.equal(doc.documentElement.classList.contains("zrb-display-original"), true);
+  assert.equal(doc.defaultView.getComputedStyle(card).display, "none");
+  assert.equal(prefs.get(plugin.PREF_READER_DISPLAY_MODE), "original");
+});
+
+
+test("reader mode returns to original when translation yields no cards", async () => {
+  const { doc, plugin, prefs } = setup();
+  const sdt = doc.createElement("div");
+  sdt.id = "sdt-content";
+  doc.body.appendChild(sdt);
+  const reader = {};
+  plugin.getRealContentDoc = () => doc;
+  plugin.syncToolbarDisplayMode = () => {};
+  plugin.translateActiveReader = async () => {};
+
+  const applied = await plugin.setReaderDisplayMode(reader, "translation");
+  assert.equal(applied, false);
+  assert.equal(doc.documentElement.dataset.zrbDisplayMode, "original");
+  assert.equal(prefs.get(plugin.PREF_READER_DISPLAY_MODE), "original");
+});
+
+// A reader view with one source paragraph and a toolbar holding the selector.
+function displayModeFixture(options = {}) {
+  const fixture = setup();
+  const { doc, plugin, prefs } = fixture;
+  prefs.set(plugin.PREF_AUTO_TRANSLATE, !!options.autoTranslate);
+  if (options.preferred) prefs.set(plugin.PREF_READER_DISPLAY_MODE, options.preferred);
+  const sdt = doc.createElement("div");
+  sdt.id = "sdt-content";
+  const source = doc.createElement("p");
+  source.textContent = "Original paragraph";
+  sdt.appendChild(source);
+  doc.body.appendChild(sdt);
+  const style = doc.createElement("style");
+  style.textContent = plugin.getGeneratedCSS();
+  doc.head.appendChild(style);
+  let card = null;
+  if (options.withCard) {
+    card = plugin.createCardElement({}, doc, "Original paragraph", "译文");
+    source.insertAdjacentElement("afterend", card);
+  }
+  const toolbarDoc = new JSDOM("<!doctype html><html><head></head><body><div class='toolbar'><div class='end'><button class='toolbar-button find'></button></div></div></body></html>").window.document;
+  const reader = { _iframeWindow: { document: toolbarDoc } };
+  plugin.getRealContentDoc = () => doc;
+  plugin.injectToolbarButton(reader, toolbarDoc);
+  const hidden = () => doc.defaultView.getComputedStyle(doc.querySelector(".zrb-original-text") || source).display === "none";
+  return { ...fixture, source, card, reader, toolbarDoc, selector: toolbarDoc.getElementById("zrb-display-mode"), hidden };
+}
+
+test("remembered translation-only mode never hides the original of an untranslated document", () => {
+  const { doc, plugin, prefs, selector, source, hidden } = displayModeFixture({ preferred: "translation" });
+  assert.equal(doc.documentElement.dataset.zrbDisplayMode, "original");
+  assert.equal(selector.value, "original");
+  assert.equal(hidden(), false);
+  assert.equal(source.textContent, "Original paragraph");
+  assert.equal(doc.querySelector(".zrb-original-text"), null);
+  // The saved choice is kept so it still applies once there is a translation.
+  assert.equal(prefs.get(plugin.PREF_READER_DISPLAY_MODE), "translation");
+});
+
+test("remembered translation-only mode is applied when translated cards already exist", () => {
+  const { doc, selector, hidden } = displayModeFixture({ preferred: "translation", withCard: true });
+  assert.equal(doc.documentElement.dataset.zrbDisplayMode, "translation");
+  assert.equal(selector.value, "translation");
+  assert.equal(hidden(), true);
+  assert.equal(doc.querySelector(".zotero-bilingual-card").classList.contains("zotero-bilingual-hidden"), false);
+});
+
+test("with auto-translate on the remembered mode applies while the original stays visible until cards exist", () => {
+  const { doc, selector, hidden } = displayModeFixture({ preferred: "translation", autoTranslate: true });
+  assert.equal(doc.documentElement.dataset.zrbDisplayMode, "translation");
+  assert.equal(selector.value, "translation");
+  assert.equal(hidden(), false);
+});
+
+test("choosing a translated mode on an untranslated document starts translation and then hides the original", async () => {
+  for (const mode of ["bilingual", "translation"]) {
+    const { doc, plugin, prefs, selector, source, hidden } = displayModeFixture({ preferred: "translation" });
+    const calls = [];
+    plugin.translateActiveReader = async (_reader, _win, preserve) => {
+      calls.push(preserve);
+      const card = plugin.createCardElement({}, doc, "Original paragraph", "译文");
+      source.insertAdjacentElement("afterend", card);
+      plugin.markSourceForTranslationOnly(source);
+    };
+    selector.value = mode;
+    selector.dispatchEvent(new selector.ownerDocument.defaultView.Event("change", { bubbles: true }));
+    await new Promise(setImmediate);
+    assert.deepEqual(calls, [true], mode);
+    assert.equal(prefs.get(plugin.PREF_READER_DISPLAY_MODE), mode);
+    assert.equal(selector.value, mode);
+    assert.equal(hidden(), mode === "translation", mode);
+  }
+});
+
+test("a failed translation leaves the original visible and the selector on original", async () => {
+  const { doc, plugin, prefs, selector, hidden } = displayModeFixture({ preferred: "original" });
+  plugin.translateActiveReader = async () => {};
+  selector.value = "translation";
+  selector.dispatchEvent(new selector.ownerDocument.defaultView.Event("change", { bubbles: true }));
+  await new Promise(setImmediate);
+  assert.equal(selector.value, "original");
+  assert.equal(doc.documentElement.dataset.zrbDisplayMode, "original");
+  assert.equal(hidden(), false);
+  assert.equal(prefs.get(plugin.PREF_READER_DISPLAY_MODE), "original");
+});
+
+test("explicit translate commands reveal translations using the remembered view", () => {
+  const { doc, plugin, prefs } = displayModeFixture({ preferred: "translation" });
+  assert.equal(plugin.getReaderDisplayMode(doc), "original");
+  plugin.revealTranslationsForExplicitTranslate(doc);
+  assert.equal(doc.documentElement.dataset.zrbDisplayMode, "translation");
+
+  const second = displayModeFixture({ preferred: "original" });
+  second.plugin.revealTranslationsForExplicitTranslate(second.doc);
+  assert.equal(second.doc.documentElement.dataset.zrbDisplayMode, "bilingual");
+  assert.equal(prefs.get(plugin.PREF_READER_DISPLAY_MODE), "translation");
+});
+
+test("an automatic translation that yields no cards reverts to original without losing the saved choice", () => {
+  const { doc, plugin, prefs, reader, selector } = displayModeFixture({ preferred: "translation", autoTranslate: true });
+  assert.equal(selector.value, "translation");
+  plugin.fallBackToOriginalWithoutCards(reader, doc);
+  assert.equal(doc.documentElement.dataset.zrbDisplayMode, "original");
+  assert.equal(selector.value, "original");
+  assert.equal(prefs.get(plugin.PREF_READER_DISPLAY_MODE), "translation");
+});
+
+test("toolbar cleanup removes the selector and any control from an older version", () => {
+  const { plugin, toolbarDoc, selector } = displayModeFixture();
+  const old = toolbarDoc.createElement("button");
+  old.id = "zotero-reading-bilingual-btn";
+  toolbarDoc.body.appendChild(old);
+  assert.ok(selector);
+  plugin.removeToolbarDisplayControls(toolbarDoc);
+  assert.equal(toolbarDoc.getElementById("zrb-display-mode"), null);
+  assert.equal(toolbarDoc.getElementById("zotero-reading-bilingual-btn"), null);
 });
 
 test("retranslating one paragraph bypasses its cached result and updates only that card", async () => {
