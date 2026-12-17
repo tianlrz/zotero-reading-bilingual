@@ -54,6 +54,8 @@ Zotero 设置 → 沉浸式双语。
 
 插件**不自带任何 API Key**，需要自己填写。Gemini 可在 Google AI Studio 免费申请。填好后点「测试连接」拉取可用模型列表。
 
+使用「自定义 OpenAI 兼容接口」时，接口地址可以填 Base URL（如 `https://api.example.com/v1`），也可以直接粘贴服务商提供的完整 Chat Completions 地址（如 `https://api.example.com/v1/chat/completions`），插件会自动去掉末尾的 `/chat/completions`（或误贴的 `/models`），再分别拼出翻译与模型列表请求，不会重复拼接。不使用 `/v1` 的路径（如 `/api/paas/v4`）原样保留。自定义服务商需兼容 OpenAI **Chat Completions** 接口，暂不支持 Responses API。若请求返回 HTTP 404，错误提示会给出格式说明和实际请求的地址（已去除 Key 与凭据）。
+
 其余选项：主力模型、进入阅读模式时自动翻译、翻译表格与图块、并发请求数、阅读模式默认页宽与字号、排版样式、自定义翻译提示词。
 
 新安装时的译文样式默认使用典雅宋体、经典学术蓝、无指示线和微透浅底；已有的自定义设置仍以各设备本地保存的值为准。设置页的「恢复默认 Prompt」会使用当前版本内置的学术翻译提示词。
